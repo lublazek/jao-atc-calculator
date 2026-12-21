@@ -14,16 +14,17 @@ dataset *Final ATC for SIDC* (`IDCC{A..E}_intradayAtc`).
 
 For delivery day **D**, local time (CET/CEST):
 
-| Run     | Calculated | Covers           |
-|---------|------------|------------------|
-| IDCC(a) | D-1 15:00  | whole day D      |
-| IDCC(b) | D-1 22:00  | whole day D      |
-| IDCC(c) | D 04:00    | D 06:00 onwards  |
-| IDCC(d) | D 10:00    | D 12:00 onwards  |
-| IDCC(e) | D 16:00    | D 18:00 onwards  |
+| Run     | Calculated | Covers           | Downloaded by default for |
+|---------|------------|------------------|---------------------------|
+| IDCC(a) | D-1 15:00  | whole day D      | tomorrow                  |
+| IDCC(b) | D-1 22:00  | whole day D      | tomorrow                  |
+| IDCC(c) | D 04:00    | D 06:00 onwards  | today                     |
+| IDCC(d) | D 10:00    | D 12:00 onwards  | today                     |
+| IDCC(e) | D 16:00    | D 18:00 onwards  | today                     |
 
-Each downloaded run is trimmed to the MTUs it covers. `latest` combines the runs:
-for every 15-min MTU it takes the newest run covering it.
+IDCC(a) and (b) are calculated the day before, so by default they are downloaded
+for tomorrow; (c), (d) and (e) for today. Giving a day downloads all runs for that
+one day instead. Each downloaded run is trimmed to the MTUs it covers.
 
 ## Setup
 
@@ -44,14 +45,14 @@ In Google Colab:
 
 ### Notebook
 
-Open `IDCC_capacities.ipynb`, set the first cell and run all cells:
+Open `IDCC_capacities.ipynb` (the first cell explains the logic), set the settings cell and run all cells:
 
 ```python
-RUN = 'latest'   # 'A'..'E', or 'latest' = newest run for every MTU
-DAY = 'today'    # 'today', 'tomorrow' or '2026-11-21'
+RUN = 'D'     # 'A'..'E'
+DAY = None    # None = default day per run (see above), or 'today', 'tomorrow', '2026-11-21'
 ```
 
-and in the second cell which zones to print:
+and in the next cell which zones to print:
 
 ```python
 COUNTRIES = ['CZ', 'SK', 'HU']
@@ -59,13 +60,17 @@ COUNTRIES = ['CZ', 'SK', 'HU']
 
 It prints import/export capacity to every other zone, per 15 minutes and per hour.
 
+After the download it prints a check table: for every run the requested day, the
+day found in the downloaded data, the number of MTUs, first and last MTU, and
+the status (`ok`, not published, data of another day, download failed).
+
 ### Command line
 
 Download runs and save them as CSV in `data/`:
 
 ```bash
-python -m jao_atc.download --day 2026-11-21 --runs ABCDE
-python -m jao_atc.download --day tomorrow --runs AB
+python -m jao_atc.download                           # default day per run
+python -m jao_atc.download --day 2026-11-21 --runs CD
 ```
 
 ### Python
@@ -74,8 +79,8 @@ python -m jao_atc.download --day tomorrow --runs AB
 from jao_atc.download import fetch_all, select
 from jao_atc.capacity import all_pairs, hourly, max_flow_paths
 
-dfs  = fetch_all('today')            # {'A': df, 'B': df, ...}; unpublished runs skipped
-df   = select(dfs, 'latest')         # border ATCs per MTU, columns like 'CZ>SK'
+dfs  = fetch_all()                   # {'A': df, ...}, default day per run; unpublished runs skipped
+df   = select(dfs, 'D')              # border ATCs per MTU, columns like 'CZ>SK'
 flow = all_pairs(df)                 # capacity for every zone pair, columns like 'CZ>HU'
 flow_h = hourly(flow)                # min of the four quarter-hours
 
@@ -114,10 +119,12 @@ ATCs, which assumes the same flow all hour and gives equal or lower values.
 
 ## Data checks
 
-The downloader warns when a run has missing MTUs (a full day has 92/96/100 MTUs
-on DST days), drops rows outside the delivery day and duplicate MTUs, and skips
-a run whose download fails without losing the others. `latest` warns when an
-older run had to fill a gap in a newer one.
+The downloader drops rows outside the delivery day and duplicate MTUs, warns when
+a run has missing MTUs (a full day has 92/96/100 MTUs on DST days) and retries a
+request up to 3 times on timeouts and server errors. A run that is not published
+or fails to download is skipped without losing the others; the check table says
+why: no data from the API, data of another day only, data only before the run's
+coverage, or the download error.
 
 ## Tests
 
@@ -129,7 +136,7 @@ python -m pytest -q tests
 
 ```
 IDCC_capacities.ipynb     notebook: settings, calculation, printed tables
-jao_atc/download.py       JAO download, run timing, latest-run view, CSV save/load
+jao_atc/download.py       JAO download, run timing and default days, check table, CSV save/load
 jao_atc/capacity.py       max-flow capacity between zones, hourly aggregation
 tests/                    unit tests (mocked HTTP, no network needed)
 ```
