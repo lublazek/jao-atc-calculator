@@ -14,8 +14,10 @@ ROWS = [
 
 
 class FakeResp:
-    def __init__(self, rows): self.rows = rows
-    def raise_for_status(self): pass
+    def __init__(self, rows, status=200): self.rows, self.status_code = rows, status
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f'{self.status_code} error', response=self)
     def json(self): return {'data': self.rows}
 
 
@@ -27,6 +29,32 @@ class FakeSession:
     def __enter__(self): return self
     def __exit__(self, *a): pass
 
+
+@pytest.fixture(autouse=True)
+def no_retry_wait(monkeypatch):
+    monkeypatch.setattr(dl, 'RETRY_WAIT', (0, 0))
+
+
+def _today():
+    return pd.Timestamp.now(tz=dl.TZ).normalize()
+
+
+def _tomorrow():
+    return (_today() + pd.DateOffset(days=1)).normalize()
+
+
+def _rows(*local_times, value=100, day='2026-11-21'):
+    return [{'dateTimeUtc': pd.Timestamp(f'{day} {t}', tz=dl.TZ).tz_convert('UTC').isoformat(),
+             'border_CZ_SK': value} for t in local_times]
+
+
+def _full_day(day, value=100, extra=()):
+    start = pd.Timestamp(day, tz=dl.TZ) if not isinstance(day, pd.Timestamp) else day
+    idx = dl._expected_mtus(start, start + pd.DateOffset(days=1))
+    return [{'dateTimeUtc': t.tz_convert('UTC').isoformat(), 'border_CZ_SK': value} for t in idx] + list(extra)
+
+
+# --- request and parsing ------------------------------------------------------
 
 def test_fetch_run_parses_and_requests_local_day():
     s = FakeSession({'IDCCD_intradayAtc': ROWS})
@@ -44,31 +72,6 @@ def test_dst_day_is_25h():
     assert s.calls[0][1] == {'FromUtc': '2026-10-24T22:00:00.000Z', 'ToUtc': '2026-10-25T23:00:00.000Z'}
 
 
-def test_not_published_raises():
-    with pytest.raises(dl.NotPublishedError):
-        dl.fetch_run('E', '2026-11-21', session=FakeSession({}))
-
-
-def test_unknown_run():
-    with pytest.raises(ValueError):
-        dl.dataset_name('F')
-
-
-def test_fetch_all_skips_missing(monkeypatch):
-    s = FakeSession({'IDCCA_intradayAtc': ROWS, 'IDCCC_intradayAtc': ROWS})  # C rows are before 06:00
-    monkeypatch.setattr(dl.requests, 'Session', lambda: s)
-    dfs = dl.fetch_all('2026-11-21', verbose=False)
-    assert sorted(dfs) == ['A']   # C trimmed to nothing -> skipped
-    assert sorted(dl.fetch_all('2026-11-21', trim=False, verbose=False)) == ['A', 'C']
-
-
-def test_save_load_roundtrip(tmp_path):
-    df = dl.fetch_run('B', '2026-11-21', session=FakeSession({'IDCCB_intradayAtc': ROWS}))
-    dl.save({'B': df}, '2026-11-21', tmp_path)
-    back = dl.load('B', '2026-11-21', tmp_path)
-    pd.testing.assert_frame_equal(df, back, check_freq=False, check_dtype=False, check_names=False)
-
-
 def test_spring_dst_day_is_23h():
     s = FakeSession({})
     with pytest.raises(dl.NotPublishedError):
@@ -76,9 +79,62 @@ def test_spring_dst_day_is_23h():
     assert s.calls[0][1] == {'FromUtc': '2026-03-28T23:00:00.000Z', 'ToUtc': '2026-03-29T22:00:00.000Z'}
 
 
-def _rows(*local_times, value=100):
-    return [{'dateTimeUtc': pd.Timestamp(f'2026-11-21 {t}', tz=dl.TZ).tz_convert('UTC').isoformat(),
-             'border_CZ_SK': value} for t in local_times]
+def test_unknown_run():
+    with pytest.raises(ValueError):
+        dl.dataset_name('F')
+
+
+def test_tomorrow():
+    assert dl._delivery_day('tomorrow') == _tomorrow()
+    assert dl._delivery_day('today') == _today()
+
+
+# --- default day per run --------------------------------------------------------
+
+def test_default_day_per_run():
+    assert [dl.default_day(r) for r in 'ABCDE'] == [_tomorrow(), _tomorrow(), _today(), _today(), _today()]
+
+
+def test_fetch_all_requests_default_day_per_run(monkeypatch):
+    s = FakeSession({})
+    monkeypatch.setattr(dl.requests, 'Session', lambda: s)
+    dl.fetch_all(verbose=False)
+    sent = {url.rsplit('/', 1)[1][4]: params['FromUtc'] for url, params in s.calls}
+    assert sent == {'A': dl._utc(_tomorrow()), 'B': dl._utc(_tomorrow()),
+                    'C': dl._utc(_today()), 'D': dl._utc(_today()), 'E': dl._utc(_today())}
+
+
+def test_fetch_run_without_day_uses_default(monkeypatch):
+    s = FakeSession({})
+    with pytest.raises(dl.NotPublishedError, match=str(_tomorrow().date())):
+        dl.fetch_run('B', session=s)
+    assert s.calls[0][1]['FromUtc'] == dl._utc(_tomorrow())
+
+
+def test_given_day_applies_to_all_runs(monkeypatch):
+    s = FakeSession({})
+    monkeypatch.setattr(dl.requests, 'Session', lambda: s)
+    dl.fetch_all('2026-11-21', verbose=False)
+    assert {p['FromUtc'] for _, p in s.calls} == {'2026-11-20T23:00:00.000Z'}
+    assert len(s.calls) == 5
+
+
+# --- not published: say what the API returned ----------------------------------
+
+def test_not_published_says_no_data():
+    with pytest.raises(dl.NotPublishedError, match='the API returned no data'):
+        dl.fetch_run('E', '2026-11-21', session=FakeSession({}))
+
+
+def test_data_for_other_day_is_reported():
+    rows = _rows('00:00', '00:15', day='2026-11-22')
+    with pytest.raises(dl.NotPublishedError, match='data for 2026-11-22, none for the requested 2026-11-21'):
+        dl.fetch_run('B', '2026-11-21', session=FakeSession({'IDCCB_intradayAtc': rows}))
+
+
+def test_only_uncovered_rows_are_reported():
+    with pytest.raises(dl.NotPublishedError, match='only before 18:00'):
+        dl.fetch_run('E', '2026-11-21', session=FakeSession({'IDCCE_intradayAtc': _rows('10:00')}))
 
 
 @pytest.mark.parametrize('run,first', [('A', '00:00'), ('B', '00:00'), ('C', '06:00'), ('D', '12:00'), ('E', '18:00')])
@@ -89,43 +145,32 @@ def test_trim_to_coverage(run, first):
     assert df.index[-1] == pd.Timestamp('2026-11-21 23:45', tz=dl.TZ)
 
 
-def test_only_uncovered_rows_counts_as_not_published():
-    with pytest.raises(dl.NotPublishedError):
-        dl.fetch_run('E', '2026-11-21', session=FakeSession({'IDCCE_intradayAtc': _rows('10:00')}))
+# --- check table ----------------------------------------------------------------
+
+def test_check_table_shows_day_from_data(monkeypatch, capsys):
+    s = FakeSession({'IDCCA_intradayAtc': _full_day(_tomorrow()),
+                     'IDCCD_intradayAtc': _full_day(_today())})
+    monkeypatch.setattr(dl.requests, 'Session', lambda: s)
+    dfs = dl.fetch_all()
+    out = capsys.readouterr().out
+    lines = {l[:3]: l for l in out.splitlines() if l.startswith('(')}
+    t, d = f'{_tomorrow():%Y-%m-%d}', f'{_today():%Y-%m-%d}'
+    assert lines['(a)'].split()[1:3] == [t, t]
+    assert lines['(a)'].split()[4:6] == ['00:00', '23:45'] and lines['(a)'].endswith('ok')
+    assert lines['(d)'].split()[1:3] == [d, d] and lines['(d)'].split()[4] == '12:00'
+    assert 'the API returned no data' in lines['(b)'] and lines['(b)'].split()[2] == '-'
+    assert sorted(dfs) == ['A', 'D']
 
 
-def test_latest_takes_newest_run_per_mtu():
-    dfs = {
-        'B': dl._to_frame(_rows('00:00', '06:00', '12:00', '18:00', value=1), dl.TZ),
-        'C': dl._to_frame(_rows('06:00', '12:00', '18:00', value=3), dl.TZ),
-        'E': dl._to_frame(_rows('18:00', value=5), dl.TZ),
-    }
-    out = dl.latest(dfs)
-    assert list(out['run']) == ['B', 'C', 'C', 'E']
-    assert list(out['CZ>SK']) == [1, 3, 3, 5]
+def test_check_table_flags_missing_and_other_days(capsys):
+    day = pd.Timestamp('2026-11-21', tz=dl.TZ)
+    rows = _full_day(day)[:-4] + _rows('00:00', day='2026-11-22')
+    df = dl.fetch_run('A', day, session=FakeSession({'IDCCA_intradayAtc': rows}))
+    line = dl.check_table({'A': day}, {'A': df}, {}).splitlines()[-1]
+    assert line.endswith('ok, 4 MTUs missing, 1 MTUs of other days dropped')
 
 
-def test_select():
-    dfs = {'A': dl._to_frame(_rows('00:00'), dl.TZ)}
-    assert dl.select(dfs, 'a') is dfs['A']
-    assert 'run' in dl.select(dfs, 'latest')
-    with pytest.raises(dl.NotPublishedError, match='published runs: A'):
-        dl.select(dfs, 'D')
-
-
-def test_tomorrow():
-    today = pd.Timestamp.now(tz=dl.TZ).normalize()
-    assert dl._delivery_day('tomorrow') == (today + pd.DateOffset(days=1)).normalize()
-    assert dl._delivery_day('today') == today
-
-
-# --- robustness ---------------------------------------------------------------
-
-def _full_day(day, value=100, extra=()):
-    start = pd.Timestamp(day, tz=dl.TZ)
-    idx = dl._expected_mtus(start, start + pd.DateOffset(days=1))
-    return [{'dateTimeUtc': t.tz_convert('UTC').isoformat(), 'border_CZ_SK': value} for t in idx] + list(extra)
-
+# --- robustness -----------------------------------------------------------------
 
 @pytest.mark.parametrize('day,n', [('2026-11-21', 96), ('2026-03-29', 92), ('2026-10-25', 100)])
 def test_complete_day_has_no_warning(day, n, recwarn):
@@ -150,44 +195,60 @@ def test_rows_outside_day_and_duplicates_are_dropped():
     assert df['CZ>SK'].iloc[0] == 999                 # last duplicate wins
 
 
-def test_fetch_all_survives_http_error(monkeypatch):
+def test_fetch_all_skips_missing(monkeypatch):
+    s = FakeSession({'IDCCA_intradayAtc': ROWS, 'IDCCC_intradayAtc': ROWS})  # C rows are before 06:00
+    monkeypatch.setattr(dl.requests, 'Session', lambda: s)
+    assert sorted(dl.fetch_all('2026-11-21', verbose=False)) == ['A']   # C trimmed to nothing -> skipped
+    assert sorted(dl.fetch_all('2026-11-21', trim=False, verbose=False)) == ['A', 'C']
+
+
+def test_fetch_all_survives_http_error(monkeypatch, capsys):
     class Flaky(FakeSession):
         def get(self, url, params, timeout):
             if 'IDCCE' in url:
+                self.calls.append((url, params))
                 raise requests.ConnectionError('timeout')
             return super().get(url, params, timeout)
     s = Flaky({'IDCCA_intradayAtc': ROWS})
     monkeypatch.setattr(dl.requests, 'Session', lambda: s)
-    assert sorted(dl.fetch_all('2026-11-21', verbose=False)) == ['A']
+    assert sorted(dl.fetch_all('2026-11-21')) == ['A']
+    assert 'download failed - timeout' in capsys.readouterr().out
+    assert sum('IDCCE' in url for url, _ in s.calls) == 3          # retried 3x before giving up
 
 
-def test_latest_ignores_rows_outside_coverage():
-    dfs = {'B': dl._to_frame(_rows('00:00', '18:00', value=1), dl.TZ),
-           'E': dl._to_frame(_rows('00:00', '18:00', value=5), dl.TZ)}     # untrimmed E
-    out = dl.latest(dfs)
-    assert list(out['run']) == ['B', 'E']
-    assert list(out['CZ>SK']) == [1, 5]
+def test_retry_after_server_error():
+    class OnceBroken(FakeSession):
+        def get(self, url, params, timeout):
+            self.calls.append((url, params))
+            return FakeResp([], 503) if len(self.calls) == 1 else FakeResp(ROWS)
+    s = OnceBroken({})
+    df = dl.fetch_run('A', '2026-11-21', session=s)
+    assert len(df) == 2 and len(s.calls) == 2
 
 
-def test_latest_fills_gap_from_older_run_and_warns():
-    dfs = {'B': dl._to_frame(_rows('18:00', '18:15', '18:30', value=1), dl.TZ),
-           'E': dl._to_frame(_rows('18:00', '18:30', value=5), dl.TZ)}     # E misses 18:15
-    with pytest.warns(UserWarning, match='1 MTU'):
-        out = dl.latest(dfs)
-    assert list(out['run']) == ['E', 'B', 'E']
-    assert list(out['CZ>SK']) == [5, 1, 5]
+def test_no_retry_on_client_error():
+    class NotFound(FakeSession):
+        def get(self, url, params, timeout):
+            self.calls.append((url, params))
+            return FakeResp([], 404)
+    s = NotFound({})
+    with pytest.raises(requests.HTTPError):
+        dl.fetch_run('A', '2026-11-21', session=s)
+    assert len(s.calls) == 1
 
 
-def test_latest_fills_missing_border_from_older_run_and_warns():
-    b = dl._to_frame(_rows('18:00', value=1), dl.TZ).assign(**{'SK>CZ': 7})
-    e = dl._to_frame(_rows('18:00', value=5), dl.TZ)                       # no SK>CZ column
-    with pytest.warns(UserWarning, match='SK>CZ'):
-        out = dl.latest({'B': b, 'E': e})
-    assert out.iloc[0]['CZ>SK'] == 5 and out.iloc[0]['SK>CZ'] == 7
+# --- select, save, load ---------------------------------------------------------
+
+def test_select():
+    dfs = {'A': dl._to_frame(_rows('00:00'), dl.TZ)}
+    assert dl.select(dfs, 'a') is dfs['A']
+    with pytest.raises(dl.NotPublishedError, match='available runs: A'):
+        dl.select(dfs, 'D')
 
 
-def test_save_load_latest(tmp_path):
-    dfs = {'B': dl._to_frame(_rows('00:00', value=1), dl.TZ)}
-    dl.save({'latest': dl.latest(dfs)}, '2026-11-21', tmp_path)
-    back = dl.load('latest', '2026-11-21', tmp_path)
-    assert list(back['run']) == ['B']
+def test_save_load_roundtrip_uses_day_from_data(tmp_path):
+    df = dl.fetch_run('C', '2026-11-21', session=FakeSession({'IDCCC_intradayAtc': _rows('06:00', '06:15')}))
+    paths = dl.save({'C': df}, tmp_path)
+    assert [p.name for p in paths] == ['IDCCC_2026-11-21.csv']
+    back = dl.load('C', '2026-11-21', tmp_path)
+    pd.testing.assert_frame_equal(df, back, check_freq=False, check_dtype=False, check_names=False)
